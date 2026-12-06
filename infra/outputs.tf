@@ -17,3 +17,23 @@ output "ecr_repository_url" {
   description = "Push the lab image here."
   value       = aws_ecr_repository.lab.repository_url
 }
+
+output "network_mode" {
+  description = "standalone or lz (ADR-0007)."
+  value       = var.network_mode
+}
+
+output "cluster_endpoint" {
+  description = "API server endpoint. In LZ mode it is private: reach it through make eks-lz-tunnel."
+  value       = module.eks.cluster_endpoint
+}
+
+output "tunnel_instance_id" {
+  description = "SSM tunnel host in LZ mode, empty in standalone mode."
+  value       = local.lz ? aws_instance.tunnel[0].id : ""
+}
+
+output "mirror_registry" {
+  description = "Registry and prefix the Helm post-renderer rewrites the Cilium images to in LZ mode."
+  value       = local.lz ? "${data.aws_caller_identity.current.account_id}.dkr.ecr.${var.region}.amazonaws.com/${local.name}/mirror" : ""
+}

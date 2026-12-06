@@ -17,6 +17,15 @@ TF := terraform -chdir=infra
 CILIUM_VERSION := 1.20.4
 KIND_CLUSTER := netseg
 IMAGE_TAG := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+# EKS_NETWORK=lz lands the cluster in the AWS landing zone's prod VPC (ADR-0007):
+# private API endpoint behind an SSM tunnel, so no /32 to scope, and the Cilium
+# images come from the ECR mirror.
+EKS_NETWORK ?= standalone
+ifeq ($(EKS_NETWORK),lz)
+EKS_NET_VARS = -var=network_mode=lz
+else
+EKS_NET_VARS = -var='cluster_public_access_cidrs=["'"$$(curl -4 -s ifconfig.me)"'/32"]'
+endif
 
 .DEFAULT_GOAL := help
 
@@ -58,7 +67,7 @@ app: ## Deploy the four-namespace topology and receivers (refuses to run before 
 
 .PHONY: demo
 demo: ## Run baseline -> hardened -> reschedule and write evidence/<run-id>/report.md
-	python3 scenarios/run.py $(if $(RUN_ID),--run-id $(RUN_ID),)
+	python3 scenarios/run.py --network $(EKS_NETWORK) $(if $(RUN_ID),--run-id $(RUN_ID),)
 
 .PHONY: baseline
 baseline: ## Apply only the permissive policy (manual exploration)
@@ -72,7 +81,8 @@ hardened: ## Apply only the hardened policy (manual exploration)
 
 .PHONY: test
 test: ## Unit-test the runner's honesty rules + evidence matchers (no cluster needed)
-	cd scenarios && python3 -m unittest -v test_classify test_matchers test_azure
+	cd scenarios && python3 -m unittest -v test_classify test_matchers test_azure test_lz
+	cd cilium/lz-mirror && python3 -m unittest -v test_rewrite
 
 # --- EKS (one bounded live session) ----------------------------------------
 # The credentialed apply and destroy are run by the operator from the saved
@@ -81,21 +91,43 @@ test: ## Unit-test the runner's honesty rules + evidence matchers (no cluster ne
 .PHONY: eks-plan
 eks-plan: ## Write infra/tfplan (endpoint scoped to your IPv4 /32) and print the apply command
 	$(TF) init -input=false
-	$(TF) plan -input=false -out=tfplan \
-		-var='cluster_public_access_cidrs=["'"$$(curl -4 -s ifconfig.me)"'/32"]'
+	$(TF) plan -input=false -out=tfplan $(EKS_NET_VARS)
 	@echo; echo "Read the plan, then run:  terraform -chdir=$(CURDIR)/infra apply $(CURDIR)/infra/tfplan"
 
 .PHONY: cilium-eks
-cilium-eks: ## Point kubectl at EKS, switch off the VPC CNI, install Cilium in ENI mode, gate
+cilium-eks: ## Point kubectl at EKS, switch off the VPC CNI, install Cilium in ENI mode, gate (EKS_NETWORK=lz: tunnel + mirror first)
+ifeq ($(EKS_NETWORK),lz)
+	scripts/eks-lz-tunnel.sh --kubeconfig-only
+	@kubectl version --request-timeout=15s >/dev/null || { echo "No API server. Start make eks-lz-tunnel EKS_NETWORK=lz in another terminal first." >&2; exit 1; }
+	scripts/eks-lz-mirror.sh
+	@helm plugin list | grep -q '^netseg-lz-mirror' || helm plugin install cilium/lz-mirror >/dev/null
+else
 	$$($(TF) output -raw configure_kubectl)
+endif
 	# aws-node stays installed but can never schedule: no node carries this label.
 	kubectl -n kube-system patch daemonset aws-node --type=strategic \
 		-p '{"spec":{"template":{"spec":{"nodeSelector":{"io.cilium/aws-node-enabled":"true"}}}}}'
 	helm repo add cilium https://helm.cilium.io/ >/dev/null 2>&1 || true
 	helm repo update cilium >/dev/null
+	$(if $(filter lz,$(EKS_NETWORK)),LZ_MIRROR_REGISTRY=$$($(TF) output -raw mirror_registry)) \
 	helm upgrade --install cilium cilium/cilium --version $(CILIUM_VERSION) -n kube-system \
+		$(if $(filter lz,$(EKS_NETWORK)),--post-renderer netseg-lz-mirror) \
 		-f cilium/values-common.yaml -f cilium/values-eks.yaml
 	cilium/readiness-gate.sh
+
+# --- LZ mode (ADR-0007) -----------------------------------------------------
+
+.PHONY: eks-lz-images
+eks-lz-images: ## LZ mode: render Cilium and rewrite infra/lz/mirror-images.txt (no credentials; CHECK=1 only diffs)
+	CILIUM_VERSION=$(CILIUM_VERSION) scripts/eks-lz-images.sh
+
+.PHONY: eks-lz-mirror
+eks-lz-mirror: ## LZ mode, after the apply: copy the Cilium images into the ECR mirror (crane, digests kept)
+	scripts/eks-lz-mirror.sh
+
+.PHONY: eks-lz-tunnel
+eks-lz-tunnel: ## LZ mode: SSM port forward to the private API endpoint (runs until Ctrl-C; keep it open)
+	scripts/eks-lz-tunnel.sh
 
 .PHONY: eks-image
 eks-image: ## Build linux/amd64, push the git-SHA tag to ECR, write the EKS kustomize overlay
@@ -111,8 +143,7 @@ eks-image: ## Build linux/amd64, push the git-SHA tag to ECR, write the EKS kust
 eks-destroy-plan: ## Remove workloads + Cilium, then write infra/destroy.tfplan and print the destroy command
 	-kubectl delete -k app/k8s --ignore-not-found --wait=true
 	-helm uninstall cilium -n kube-system --wait
-	$(TF) plan -destroy -input=false -out=destroy.tfplan \
-		-var='cluster_public_access_cidrs=["'"$$(curl -4 -s ifconfig.me)"'/32"]'
+	$(TF) plan -destroy -input=false -out=destroy.tfplan $(EKS_NET_VARS)
 	@echo; echo "Read the plan, then run:  terraform -chdir=$(CURDIR)/infra apply $(CURDIR)/infra/destroy.tfplan"
 	@echo "Then:  make eks-verify-gone"
 
@@ -124,7 +155,8 @@ eks-verify-gone: ## Confirm nothing hourly survived: no cluster, no NAT gateway,
 	echo "clusters:   $$(aws eks list-clusters --region $$r --query 'clusters[?@==`netseg`]' --output text)"; \
 	echo "nat gws:    $$(aws ec2 describe-nat-gateways --region $$r --filter Name=tag:Project,Values=eks-network-segmentation Name=state,Values=available,pending --query 'NatGateways[].NatGatewayId' --output text)"; \
 	echo "lab ENIs:   $$(aws ec2 describe-network-interfaces --region $$r --filters Name=tag:cilium-managed,Values=true --query 'NetworkInterfaces[].NetworkInterfaceId' --output text)"; \
-	echo "(all three empty = nothing left running)"
+	echo "tunnel:     $$(aws ec2 describe-instances --region $$r --filters Name=tag:Project,Values=eks-network-segmentation Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)"; \
+	echo "(all four empty = nothing left running)"
 
 # --- AKS (one bounded live session, ADR-0006) -------------------------------
 # Same flow as EKS. The credentialed apply and destroy are run by the operator

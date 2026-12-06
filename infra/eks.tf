@@ -14,16 +14,33 @@ module "eks" {
 
   # Public endpoint scoped to the operator's /32 (variables.tf refuses
   # 0.0.0.0/0). The runner drives kubectl and Hubble from the laptop.
-  cluster_endpoint_public_access       = true
-  cluster_endpoint_public_access_cidrs = var.cluster_public_access_cidrs
+  cluster_endpoint_public_access = !local.lz
+  # null in LZ mode: EKS validates this list even with the public endpoint off,
+  # and rejects the TEST-NET placeholder the variable defaults to (found on the
+  # self-healing lab's first LZ apply).
+  cluster_endpoint_public_access_cidrs = local.lz ? null : var.cluster_public_access_cidrs
 
   authentication_mode                      = "API_AND_CONFIG_MAP"
   enable_cluster_creator_admin_permissions = true
 
   cluster_enabled_log_types = ["api", "audit", "authenticator"]
 
-  vpc_id     = module.vpc.vpc_id
-  subnet_ids = module.vpc.private_subnets
+  vpc_id     = local.vpc_id
+  subnet_ids = local.private_subnet_ids
+
+  # LZ mode (ADR-0007): the endpoint is private only, and the operator reaches
+  # it through the SSM tunnel instance (lz.tf). Only that instance gets 443.
+  cluster_endpoint_private_access = true
+  cluster_security_group_additional_rules = local.lz ? {
+    ingress_tunnel = {
+      description              = "HTTPS from the SSM tunnel instance"
+      protocol                 = "tcp"
+      from_port                = 443
+      to_port                  = 443
+      type                     = "ingress"
+      source_security_group_id = aws_security_group.tunnel[0].id
+    }
+  } : {}
 
   # Under Cilium ENI IPAM, pod addresses live on ENIs that carry the NODE
   # security group, so that group is a filter on every cross-node pod-to-pod
@@ -53,7 +70,7 @@ module "eks" {
       max_size       = 1
       desired_size   = 1
       capacity_type  = "ON_DEMAND"
-      subnet_ids     = [module.vpc.private_subnets[slot == "a" ? 0 : 1]]
+      subnet_ids     = [local.private_subnet_ids[slot == "a" ? 0 : 1]]
 
       labels = { "lab.node/slot" = slot }
 
