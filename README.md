@@ -84,6 +84,33 @@ pod can reach by default, so there is a seventh row.
 one verdict never hides the other. Host network pods are not covered by pod
 policy, and the report says so. Source: `docs/diagram_azure.py`.*
 
+### The same matrix in the AWS landing zone
+
+The EKS variant also ran inside the
+[AWS landing zone](https://github.com/jordann6/aws-landing-zone)'s prod VPC on
+2026-12-06 ([ADR-0007](docs/adr/0007-aws-lz-mode.md)), with a private API
+endpoint behind an SSM tunnel, Cilium pulled from an ECR mirror, and egress only
+through the landing zone's transit gateway and Network Firewall. Evidence is
+`evidence/eks-lz-1/report.md`, and it PASSED. Every row matched the standalone
+run, the metadata baseline was still Allowed, so the landing zone's
+instance defaults did not hide the exposure the policy has to close, and the reschedule kept every identity while every IP
+changed.
+
+A firewall would blur a measurement of pod policy, which is why ADR-0002 keeps it
+out of the matrix. So in this mode the internet row targets
+`checkip.amazonaws.com`, which the firewall allows, and its verdict is pod policy
+alone. A separate `lz-firewall` row sends the frontend to `example.com`. Its
+baseline column is the firewall's proof, with Cilium forwarding the flow and
+nothing coming back.
+
+![The lab in the AWS landing zone](docs/architecture-lz.png)
+
+*Landing zone mode. Green is the operator path (Cilium images copied into the
+ECR mirror, the API reached through Session Manager). Red is the compromised
+frontend's egress, denied by pod policy for the allowlisted host after
+hardening, and dropped at the firewall for the host the landing zone never
+allowed. Source: `docs/diagram_lz.py`.*
+
 The metadata probe is a reachability check (the IMDSv2 token endpoint answers),
 the precondition for T1552.005. It never requests a credential path and the
 token is discarded unprinted. Network access is not credential theft.
@@ -131,6 +158,12 @@ it could not first show was needed.
   code. These rules are unit tested (`make test`).
 
 ## What broke while building it
+
+- **A private endpoint rejects a placeholder CIDR.** The standalone module
+  passes a TEST-NET range as its public access list. With the endpoint private
+  in landing zone mode, EKS refused the cluster update until the list was null.
+- **Session Manager ends idle sessions after 20 minutes.** The SSM tunnel
+  dropped between rows, so the tunnel script now reconnects on its own.
 
 - **Strict DNS allowlists broke the legitimate app first.** With the default
   `ndots:5`, the pod's resolver asked for
@@ -201,6 +234,8 @@ make kind-down
 Live EKS (one bounded session, operator runs the apply and destroy from saved
 plans): see [docs/runbook-aws.md](docs/runbook-aws.md). AKS has `make aks-*`
 targets with the same saved-plan flow and a drain timeout on both node pools.
+`EKS_NETWORK=lz` runs the EKS variant inside the AWS landing zone's prod VPC
+([ADR-0007](docs/adr/0007-aws-lz-mode.md)).
 
 ## Repository layout
 
