@@ -14,8 +14,11 @@ module "eks" {
 
   # Public endpoint scoped to the operator's /32 (variables.tf refuses
   # 0.0.0.0/0). The runner drives kubectl and Hubble from the laptop.
-  cluster_endpoint_public_access       = !local.lz
-  cluster_endpoint_public_access_cidrs = var.cluster_public_access_cidrs
+  cluster_endpoint_public_access = !local.lz
+  # null in LZ mode: EKS validates this list even with the public endpoint off,
+  # and rejects the TEST-NET placeholder the variable defaults to (found on the
+  # self-healing lab's first LZ apply).
+  cluster_endpoint_public_access_cidrs = local.lz ? null : var.cluster_public_access_cidrs
 
   authentication_mode                      = "API_AND_CONFIG_MAP"
   enable_cluster_creator_admin_permissions = true
