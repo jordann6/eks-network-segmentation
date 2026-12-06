@@ -29,6 +29,9 @@ locals {
 # rows, and the matrix could no longer attribute the denial to pod policy.
 # Security groups exist (module defaults) and are identical in both runs.
 module "vpc" {
+  # Standalone only. In LZ mode the landing zone owns the network (lz.tf).
+  count = local.lz ? 0 : 1
+
   source  = "terraform-aws-modules/vpc/aws"
   version = "~> 5.8"
 

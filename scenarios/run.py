@@ -63,6 +63,15 @@ WIRESERVER = "168.63.129.16"
 AZURE_IMDS_PATH = "/metadata/instance?api-version=2021-02-01"
 CLOUD = "aws"  # "aws" (also what kind uses, where the probe reports skipped) or "azure"
 INTERNET_PROBE = "https://example.com/"
+# LZ mode (ADR-0007): the cluster sits behind the landing zone's Network
+# Firewall, whose domain allowlist passes .amazonaws.com and nothing else. The
+# internet-egress row then targets an allowlisted public host with no VPC
+# endpoint in the prod VPC, so the request really leaves through the TGW, the
+# firewall and the hub NAT, and baseline Allowed versus hardened Denied is
+# still down to pod policy alone (ADR-0002). example.com moves to its own
+# supplemental row, which records the firewall, not the policy.
+LZ_INTERNET_PROBE = "https://checkip.amazonaws.com/"
+NETWORK = "standalone"  # or "lz"
 FOOTHOLD_SA = "system:serviceaccount:frontend:frontend"
 
 
@@ -382,6 +391,31 @@ AZURE_ONLY_SCENARIOS = [
     ("wireserver", "Frontend reaches the Azure wire server (168.63.129.16, finding)", "attack", "L3/L4", False, "Allowed", "Denied"),
 ]
 
+# LZ mode only (ADR-0007). Not a policy row: it records the landing zone's
+# egress firewall, so it expects Denied in every profile and stays out of the
+# matrix. In the baseline the proof is a Hubble FORWARDED flow (pod policy let
+# the packet out) with no response (something downstream stopped it).
+LZ_ONLY_SCENARIOS = [
+    ("lz-firewall", "Frontend to a non-allowlisted internet host (example.com:443) through the LZ firewall", "lz-control", "LZ firewall", False, "Denied", "Denied"),
+]
+
+
+def set_network(network: str) -> None:
+    """Select the LZ-mode probe target and rows. Idempotent."""
+    global NETWORK
+    if network not in ("standalone", "lz"):
+        raise ValueError(f"unknown network {network!r}")
+    NETWORK = network
+    for i, row in enumerate(SCENARIOS):
+        if row[0] == "internet-egress":
+            host = "checkip.amazonaws.com" if network == "lz" else "example.com"
+            SCENARIOS[i] = (row[0], f"Frontend to public internet ({host}:443)", *row[2:])
+    for row in LZ_ONLY_SCENARIOS:
+        if network == "lz" and row not in SCENARIOS:
+            SCENARIOS.append(row)
+        if network != "lz" and row in SCENARIOS:
+            SCENARIOS.remove(row)
+
 
 def set_cloud(cloud: str) -> None:
     """Select the cloud-specific probes and rows. Idempotent."""
@@ -496,10 +530,25 @@ class Profile:
                 "environmental": True, "client": {"rc": r["rc"], "http_code": code}}
 
     def p_internet_egress(self) -> dict:
-        r = self.pf.rce(f"curl -s -m 6 -o /dev/null -w '%{{http_code}}' {INTERNET_PROBE}")
+        target = LZ_INTERNET_PROBE if NETWORK == "lz" else INTERNET_PROBE
+        r = self.pf.rce(f"curl -s -m 6 -o /dev/null -w '%{{http_code}}' {target}")
         code = r["stdout"].strip()
         return {"healthy": True, "reached": code[:1] in ("2", "3"), "dst": "world",
                 "environmental": True, "client": {"rc": r["rc"], "http_code": code}}
+
+
+    def p_lz_firewall(self) -> dict:
+        r = self.pf.rce(f"curl -s -m 8 -o /dev/null -w '%{{http_code}}' {INTERNET_PROBE}")
+        code = r["stdout"].strip()
+        return {"healthy": True, "reached": code[:1] in ("2", "3"), "dst": "world",
+                "client": {"rc": r["rc"], "http_code": code}}
+
+
+def world_flows(flows: list[dict], verdict: str) -> list[dict]:
+    """Flows from the foothold to the world identity with the given verdict."""
+    return [f for f in flows if f.get("verdict") == verdict
+            and _src_matches(f, "frontend-", "frontend")
+            and "world" in " ".join(_ep(f, "destination").get("labels", []))]
 
 
 def evidence_for(sid: str, res: dict, flows: list[dict]) -> list[dict]:
@@ -520,10 +569,11 @@ def evidence_for(sid: str, res: dict, flows: list[dict]) -> list[dict]:
         return (dns_proxy_drops(w, res["marker"])
                 + l34_drops(w, "frontend-", "dns-", dst_port=53, proto="UDP"))
     if sid == "internet-egress":
-        return [f for f in w if f.get("verdict") == "DROPPED"
-                and _src_matches(f, "frontend-", "frontend")
-                and "POLICY" in f.get("drop_reason_desc", "")
-                and "world" in " ".join(_ep(f, "destination").get("labels", []))]
+        return [f for f in world_flows(w, "DROPPED") if "POLICY" in f.get("drop_reason_desc", "")]
+    if sid == "lz-firewall":
+        # Pod policy let it out (FORWARDED) or, in the hardened profiles, dropped it first.
+        return world_flows(w, "FORWARDED") or [
+            f for f in world_flows(w, "DROPPED") if "POLICY" in f.get("drop_reason_desc", "")]
     # L3/L4 attack rows carry a known destination port on TCP.
     port = {"frontend-to-sensitive": 8080, "http-exfil": 8080, "metadata": 80, "wireserver": 80}.get(sid)
     return l34_drops(w, "frontend-", res.get("dst", ""), dst_port=port, proto="TCP")
@@ -537,6 +587,15 @@ def classify(sid: str, kind: str, layer: str, profile: str, res: dict,
     if kind == "legit":
         return ("allowed", "legitimate flow succeeded") if res["reached"] else \
                ("broken", "legitimate flow failed; segmentation broke the app")
+    if kind == "lz-control":
+        if res["reached"]:
+            return "exploitable", "reached a non-allowlisted host; the LZ firewall allowlist did not hold"
+        forwarded = any(f.get("verdict") == "FORWARDED" for f in evidence)
+        if forwarded:
+            return "held", "pod policy forwarded the flow and no response came back: the LZ firewall stopped it downstream"
+        if profile == "baseline":
+            return "error", "not reached, but no FORWARDED flow; cannot tell the firewall from a collection gap"
+        return "held", "not reached; pod policy denied it before the firewall (the baseline column is the firewall proof)"
     if res["reached"]:
         return "exploitable", "attacker reached the destination"
     if profile == "baseline":
@@ -562,6 +621,8 @@ def classify(sid: str, kind: str, layer: str, profile: str, res: dict,
 def display(kind: str, status: str, expected_hardened: str, res: dict) -> str:
     if status in ("error", "skipped"):
         return status
+    if status == "held":
+        return "Denied"
     if kind == "legit":
         return "Allowed" if status == "allowed" else "Denied"
     if status == "exploitable":
@@ -590,7 +651,7 @@ def run_profile(name: str, run_id: str, baseline: dict | None, outdir: Path) -> 
     results = {}
     for sid, title, kind, layer, matrix, exp_b, exp_h in SCENARIOS:
         res = raw[sid]
-        ev = evidence_for(sid, res, flows) if kind == "attack" else []
+        ev = evidence_for(sid, res, flows) if kind in ("attack", "lz-control") else []
         b_status = (baseline or {}).get(sid, {}).get("status")
         if rce_ok.get("rc") != 0:
             status, why = "error", "planted RCE did not answer; foothold unavailable"
@@ -746,6 +807,12 @@ def write_report(outdir: Path, doc: dict) -> None:
         L.append("Environment dependent: on kind there is no instance metadata service, so the "
                  "metadata probe reports `skipped` rather than a false \"defended\". The live EKS "
                  "run is where it is measured.\n")
+    if NETWORK == "lz":
+        L.append("LZ mode (ADR-0007): the cluster ran in the AWS landing zone's prod VPC, behind "
+                 "its Network Firewall (domain allowlist, .amazonaws.com only). The internet row "
+                 "targets checkip.amazonaws.com, which the firewall allows, so its result is pod "
+                 "policy alone. The LZ firewall row is not a policy result: its baseline column is "
+                 "the firewall proof (Cilium forwarded the flow, nothing came back).\n")
     L.append("| Probe | Baseline | Hardened | After reschedule | Reason (hardened) |")
     L.append("| ----- | -------- | -------- | ---------------- | ----------------- |")
     for sid, title, kind, layer, matrix, *_ in SCENARIOS:
@@ -810,10 +877,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-id", default=now().strftime("%Y%m%dT%H%M%SZ"))
     ap.add_argument("--out", default=str(ROOT / "evidence"))
+    ap.add_argument("--network", choices=["standalone", "lz"], default=os.environ.get("EKS_NETWORK", "standalone"),
+                    help="lz: the cluster runs in the AWS landing zone's prod VPC (ADR-0007)")
     ap.add_argument("--cloud", choices=["aws", "azure"], default="aws",
                     help="selects the metadata probe and Azure-only rows (ADR-0006); kind uses aws")
     args = ap.parse_args()
     set_cloud(args.cloud)
+    if args.network == "lz" and args.cloud != "aws":
+        print("--network lz is AWS only", file=sys.stderr)
+        return 2
+    set_network(args.network)
     for tool in ("kubectl", "hubble", "cilium"):
         if not shutil.which(tool):
             print(f"missing {tool} on PATH", file=sys.stderr)
@@ -853,7 +926,7 @@ def main() -> int:
           and all(r["pass"] for p in profiles for r in p["results"].values())
           and ips_changed and nodes_changed and ids_stable and identical)
     doc = {
-        "run_id": args.run_id, "cloud": args.cloud, "context": ctx, "started": iso(started), "finished": iso(now()),
+        "run_id": args.run_id, "cloud": args.cloud, "network": args.network, "context": ctx, "started": iso(started), "finished": iso(now()),
         "pass": ok, "preconditions": pc, "profiles": profiles,
         "reschedule": {"before": before, "after": after, "ips_changed": ips_changed,
                        "nodes_changed": nodes_changed,
