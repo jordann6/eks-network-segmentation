@@ -33,6 +33,13 @@ command -v session-manager-plugin >/dev/null || {
 	exit 1
 }
 echo "eks-lz-tunnel: forwarding 127.0.0.1:$port to $host:443 through $instance (Ctrl-C ends it)"
-exec aws ssm start-session --target "$instance" \
-	--document-name AWS-StartPortForwardingSessionToRemoteHost \
-	--parameters "{\"host\":[\"$host\"],\"portNumber\":[\"443\"],\"localPortNumber\":[\"$port\"]}"
+# Session Manager ends a session after 20 idle minutes (the account's
+# idleSessionTimeout), which drops the port mid-run. Reconnect until Ctrl-C.
+trap 'exit 0' INT TERM
+while true; do
+	aws ssm start-session --target "$instance" \
+		--document-name AWS-StartPortForwardingSessionToRemoteHost \
+		--parameters "{\"host\":[\"$host\"],\"portNumber\":[\"443\"],\"localPortNumber\":[\"$port\"]}" || true
+	echo "eks-lz-tunnel: session ended, reconnecting" >&2
+	sleep 2
+done
